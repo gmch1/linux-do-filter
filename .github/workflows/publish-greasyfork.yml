@@ -1,0 +1,190 @@
+name: Publish to Greasy Fork
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - linux-do-list-filter.user.js
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GREASYFORK_WEBHOOK_URL: ${{ secrets.GREASYFORK_WEBHOOK_URL }}
+      GREASYFORK_WEBHOOK_SECRET: ${{ secrets.GREASYFORK_WEBHOOK_SECRET }}
+
+    steps:
+      - name: Send signed push event
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          node <<'NODE'
+          const crypto = require('crypto');
+          const fs = require('fs');
+          const https = require('https');
+
+          const webhookUrl = process.env.GREASYFORK_WEBHOOK_URL;
+          const webhookSecret =
+            process.env.GREASYFORK_WEBHOOK_SECRET;
+
+          if (!webhookUrl || !webhookSecret) {
+            throw new Error(
+              'Missing GREASYFORK_WEBHOOK_URL or ' +
+                'GREASYFORK_WEBHOOK_SECRET repository secret.',
+            );
+          }
+
+          let payload;
+
+          if (process.env.EVENT_NAME === 'push') {
+            const event = JSON.parse(
+              fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'),
+            );
+            const eventCommits = Array.isArray(event.commits)
+              ? event.commits
+              : [];
+            const commits = eventCommits.length > 0
+              ? eventCommits.map((commit) => ({
+                  id: commit.id,
+                  message: commit.message,
+                  modified: [
+                    ...(commit.modified || []),
+                    ...(commit.added || []),
+                  ],
+                }))
+              : [
+                  {
+                    id: process.env.COMMIT_SHA,
+                    message: 'Greasy Fork publication',
+                    modified: ['linux-do-list-filter.user.js'],
+                  },
+                ];
+
+            // Actions 的 push 事件有时会保留 commits，却省略每个提交的
+            // added/modified 文件列表。工作流已由该用户脚本的 paths 过滤器
+            // 触发，因此可安全补一个明确的脚本修改记录给 Greasy Fork。
+            if (
+              !commits.some(({ modified }) =>
+                modified.includes('linux-do-list-filter.user.js'),
+              )
+            ) {
+              commits.push({
+                id: process.env.COMMIT_SHA,
+                message: 'Greasy Fork publication',
+                modified: ['linux-do-list-filter.user.js'],
+              });
+            }
+
+            payload = {
+              ref: event.ref,
+              repository: {
+                html_url: event.repository.html_url,
+                clone_url: event.repository.clone_url,
+              },
+              commits,
+            };
+          } else {
+            payload = {
+              ref: 'refs/heads/main',
+              repository: {
+                html_url:
+                  `${process.env.SERVER_URL}/${process.env.REPOSITORY}`,
+                clone_url:
+                  `${process.env.SERVER_URL}/${process.env.REPOSITORY}.git`,
+              },
+              commits: [
+                {
+                  id: process.env.COMMIT_SHA,
+                  message: 'Manual Greasy Fork publication',
+                  modified: ['linux-do-list-filter.user.js'],
+                },
+              ],
+            };
+          }
+
+          const body = JSON.stringify(payload);
+          const signature =
+            `sha1=${crypto
+              .createHmac('sha1', webhookSecret)
+              .update(body)
+              .digest('hex')}`;
+          const url = new URL(webhookUrl);
+
+          const request = https.request(
+            url,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(body),
+                'user-agent': 'linux-do-list-filter-publisher',
+                'x-github-event': 'push',
+                'x-github-delivery': String(process.env.RUN_ID),
+                'x-hub-signature': signature,
+              },
+            },
+            (response) => {
+              let responseBody = '';
+              response.setEncoding('utf8');
+              response.on('data', (chunk) => {
+                responseBody += chunk;
+              });
+              response.on('end', () => {
+                let result;
+
+                try {
+                  result = JSON.parse(responseBody);
+                } catch {
+                  result = { message: responseBody };
+                }
+
+                const updatedScripts =
+                  Array.isArray(result.updated_scripts)
+                    ? result.updated_scripts
+                    : [];
+                const failedScripts =
+                  Array.isArray(result.updated_failed)
+                    ? result.updated_failed
+                    : [];
+
+                console.log(
+                  JSON.stringify(
+                    {
+                      status: response.statusCode,
+                      updated_scripts: updatedScripts,
+                      updated_failed: failedScripts,
+                      message: result.message,
+                    },
+                    null,
+                    2,
+                  ),
+                );
+
+                if (
+                  response.statusCode < 200 ||
+                  response.statusCode >= 300 ||
+                  failedScripts.length > 0 ||
+                  updatedScripts.length === 0
+                ) {
+                  process.exitCode = 1;
+                }
+              });
+            },
+          );
+
+          request.on('error', (error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+          });
+          request.end(body);
+          NODE
